@@ -1254,7 +1254,7 @@ function vLibrary() {
 function syncPanel(cloud) {
   const files = '<div class="row" style="margin-top:12px"><button class="btn" data-act="save-sync">Save sync file</button><button class="btn" data-act="pick">Load sync file</button></div>';
   if (cloud) return '<ol class="steps muted"><li>Open this same page on your other device while signed in to Claude.</li><li>Study on either device. The other catches up within seconds when it is open, or the next time you open it.</li></ol>' + files;
-  if (Hub.cfg) return '<div class="row"><button class="btn ink" data-act="hub-sync">Sync now</button><button class="btn" data-act="hub-off">Disconnect this device</button></div>' + installHint() + '<details class="tbl" style="margin-top:12px"><summary>Move a sync file by hand instead</summary>' + files + '</details>';
+  if (Hub.cfg) return '<div class="row"><button class="btn ink" data-act="hub-sync">Sync now</button><button class="btn" data-act="hub-copy">Copy token for another device</button><button class="btn" data-act="hub-off">Disconnect this device</button></div>' + installHint() + '<details class="tbl" style="margin-top:12px"><summary>Move a sync file by hand instead</summary>' + files + '</details>';
   return '<p class="muted" style="margin:0 0 10px">Connect a private GitHub repository and every device you connect to it stays in step automatically. The token is stored only in this browser and is sent only to GitHub.</p>'
     + '<ol class="steps muted"><li>Have a private repository for your progress, for example <span class="mono">yourname/basis-sync</span>. It can be empty.</li><li><a href="https://github.com/settings/personal-access-tokens/new" target="_blank" rel="noopener noreferrer">Create a fine-grained token</a>: Repository access, Only select repositories, pick that repository. Permissions, Contents, Read and write.</li><li>Enter both here. Repeat this step once on each device.</li></ol>'
     + '<form id="hubForm" class="row" style="margin-top:12px;align-items:flex-end"><div style="flex:1 1 200px"><label class="fl" for="hubRepo" style="margin-bottom:5px">Repository</label><input class="inp" style="width:100%" type="text" id="hubRepo" placeholder="yourname/basis-sync" autocomplete="off" autocapitalize="off" spellcheck="false" required></div>'
@@ -1312,6 +1312,11 @@ const ACT = {
   exit() { SESSION = null; go('today'); }, home() { SESSION = null; go('today'); }, 'go-stats'() { SESSION = null; go('stats'); },
   'go-sync'() { go('library'); },
   'hub-sync'() { Hub.sync(); },
+  'hub-copy'() {
+    const t = Hub.cfg && Hub.cfg.token; if (!t) return;
+    const manual = () => modal('<h2>Your token</h2><p class="muted">Select and copy it, then paste it into Basis on your other device with the repository <b>' + esc(Hub.cfg.repo) + '</b>.</p><input type="text" readonly value="' + esc(t) + '" onfocus="this.select()"><div class="row"><button class="btn ink" data-act="close">Done</button></div>');
+    try { navigator.clipboard.writeText(t).then(() => toast('Token copied. Paste it into Basis on your other device.'), manual); } catch (e) { manual(); }
+  },
   'hub-off'() { confirmBox('Disconnect this device?', 'Your progress stays on this device and in the repository. This device just stops syncing until you connect again.', 'Disconnect', () => { Hub.disconnect(); render(); }); },
   flag() { const r = SESSION.cur, s = getSt(r.deck, r.id); s.flag = s.flag ? 0 : 1; setSt(r.deck, r.id, s); render(); },
   suspend() { const r = SESSION.cur, s = getSt(r.deck, r.id); s.susp = 1; setSt(r.deck, r.id, s); SESSION.cur = null; toast('Suspended. Find it in Browse to bring it back.'); render(); },
