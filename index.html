@@ -67,6 +67,8 @@ h1,h2,h3{font-family:var(--display);margin:0;text-wrap:balance;letter-spacing:-.
 .sync{margin-top:auto;display:flex;align-items:center;gap:8px;border:1px solid var(--rule);background:transparent;border-radius:999px;padding:6px 11px;font:500 11.5px var(--mono);color:var(--ink2);text-align:left}
 .sync i{width:8px;height:8px;border-radius:50%;background:var(--ink3);flex:none}
 .sync.ok i{background:var(--good)} .sync.busy i{background:var(--hard)} .sync.bad i{background:var(--again)}
+.sync.mini{display:none}
+.update{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;background:var(--canary-soft);border:1px solid var(--rule);border-left:4px solid var(--canary);border-radius:var(--r);padding:10px 14px;margin:0 0 18px;font-weight:600;font-size:14px}
 #main{padding:28px clamp(16px,4vw,44px) 64px;max-width:1080px;width:100%;outline:none}
 
 /* form-style labels */
@@ -213,6 +215,7 @@ details.tbl table{border-collapse:collapse;margin-top:6px;width:100%} details.tb
   #app{display:block}
   .nav{position:fixed;inset:auto 0 0 0;top:auto;height:auto;z-index:40;flex-direction:row;align-items:center;padding:6px 8px calc(6px + env(safe-area-inset-bottom,0px));border-right:0;border-top:1px solid var(--rule);gap:0}
   .brand,.nav .sync{display:none}
+  .sync.mini{display:flex;width:fit-content;margin:6px 0 0 auto;padding:4px 9px}
   .tabs{flex-direction:row;flex:1;justify-content:space-around}
   .tabs a{flex-direction:column;gap:2px;font-size:11px;padding:5px 12px}
   #main{padding:18px 16px 96px}
@@ -492,6 +495,7 @@ const pendingLocal = new Set(); let localTimer = 0;
 function touch(k) { pendingLocal.add(k); clearTimeout(localTimer); localTimer = setTimeout(flushLocal, 250); Cloud.mark(k); Hub.mark(k); }
 function flushLocal() { pendingLocal.forEach(k => { if (D[k]) KV.set(k, D[k]); }); pendingLocal.clear(); }
 addEventListener('pagehide', flushLocal);
+document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'hidden') flushLocal(); }); // phones often skip pagehide
 
 // ---------- merging (used by cloud sync and by sync-file import) ----------
 function mergeDoc(key, R) {
@@ -929,8 +933,12 @@ async function saveFile(filename, text) {
 //   data/deck-<id>.json     cards of an imported deck, and edits to built-in cards
 // Each sync pulls files that changed, merges them entry by entry, then pushes what this device has that
 // GitHub lacks. If another device pushed in between, GitHub rejects the write and the sync runs again.
+// While the app is open it also checks GitHub every `poll` ms, so work done on another device shows up
+// without a reload. A file that still needs uploading is remembered on disk the moment it changes, so an
+// upload cut short by closing the app goes out the next time the app opens.
 const Hub = {
   cfg: null, state: 'off', err: '', busy: false, again: false, timer: 0, shas: {}, dirty: new Set(), ver: {}, last: 0,
+  poll: 45000, gap: 45000, wait: 5000, timeout: 45000, began: 0, due: 0, fullAt: 0, hid: 0, ctl: null, checking: false,
   api: 'https://api.github.com',
   available: () => !(window.claude && window.claude.use),
   fileOf(k) { if (k === 'meta' || k[0] === 's') return 'state.json'; if (k[0] === 'l') return 'log-' + k.slice(2, 9) + '.json'; if (k[0] === 'c') return 'deck-' + k.slice(2, k.lastIndexOf(':')) + '.json'; return null; },
@@ -939,12 +947,35 @@ const Hub = {
   async load() {
     if (!this.available()) return;
     const c = await KV.get('m:~hub');
-    if (c && c.repo && c.token) { this.cfg = { repo: c.repo, token: c.token }; this.shas = c.shas || {}; (c.dirty || []).forEach(f => this.dirty.add(f)); this.last = c.last || 0; this.set('idle'); this.sync(); }
+    if (c && c.repo && c.token) {
+      this.cfg = { repo: c.repo, token: c.token }; this.shas = c.shas || {}; (c.dirty || []).forEach(f => this.dirty.add(f)); this.last = c.last || 0; this.fullAt = c.full || 0;
+      try { JSON.parse(localStorage.getItem('basis:m:~dirty') || '[]').forEach(f => this.dirty.add(f)); } catch (e) {}
+      // Do not trust the bookkeeping forever: compare this device with GitHub file by file every few hours,
+      // and once in full after an update, so anything that was never uploaded is found and sent.
+      if ((c.v || 1) < 2) this.recheck(true); else if (tnow() - this.fullAt > 6 * 36e5) this.recheck(false);
+      this.set('idle'); this.sync();
+    }
   },
-  save() { if (this.cfg) KV.set('m:~hub', { repo: this.cfg.repo, token: this.cfg.token, shas: this.shas, dirty: Array.from(this.dirty), last: this.last }); },
+  save() {
+    if (!this.cfg) return;
+    const dirty = Array.from(this.dirty);
+    KV.set('m:~hub', { v: 2, repo: this.cfg.repo, token: this.cfg.token, shas: this.shas, dirty, last: this.last, full: this.fullAt });
+    try { localStorage.setItem('basis:m:~dirty', JSON.stringify(dirty)); } catch (e) {} // written at once, so it survives the app being closed
+  },
+  // Forget what this device believes GitHub holds, so the next sync downloads and compares the files themselves.
+  recheck(all) {
+    const d = new Date(tnow() - ROLL), ym = x => x.getFullYear() + '-' + String(x.getMonth() + 1).padStart(2, '0'), cur = ym(d); d.setDate(0); const prev = ym(d);
+    for (const name in this.shas) if (all || !/^log-/.test(name) || name === 'log-' + cur + '.json' || name === 'log-' + prev + '.json') delete this.shas[name];
+    this.checking = true;
+  },
+  full() { this.recheck(true); return this.sync(); },
   set(s) { this.state = s; if (typeof paintSync === 'function') paintSync(); },
   req(method, path, body, raw) {
-    return fetch(this.api + '/repos/' + this.cfg.repo + path, { method, cache: 'no-store', headers: { Authorization: 'Bearer ' + this.cfg.token, Accept: raw ? 'application/vnd.github.raw+json' : 'application/vnd.github+json', 'X-GitHub-Api-Version': '2022-11-28' }, body: body ? JSON.stringify(body) : undefined });
+    // Every request gives up after a while. Without this, a request frozen when the phone suspends the app
+    // would leave the sync marked busy for good.
+    const ctl = typeof AbortController === 'function' ? new AbortController() : null;
+    if (ctl) { this.ctl = ctl; setTimeout(() => ctl.abort(), this.timeout * (body ? 2 : 1)); }
+    return fetch(this.api + '/repos/' + this.cfg.repo + path, { method, cache: 'no-store', signal: ctl ? ctl.signal : undefined, headers: { Authorization: 'Bearer ' + this.cfg.token, Accept: raw ? 'application/vnd.github.raw+json' : 'application/vnd.github+json', 'X-GitHub-Api-Version': '2022-11-28' }, body: body ? JSON.stringify(body) : undefined });
   },
   fail(res) {
     const e = new Error(res.status === 401 ? 'GitHub rejected the token. It may have expired or been revoked.' : res.status === 403 ? 'GitHub refused the request. Check that the token has Contents: Read and write on this repository.' : res.status === 404 ? 'Repository not found, or the token cannot see it.' : 'GitHub answered ' + res.status + '.');
@@ -959,16 +990,25 @@ const Hub = {
     if (!res.ok) { this.cfg = prev; throw this.fail(res); }
     const info = await res.json();
     if (info.permissions && info.permissions.push === false) { this.cfg = prev; throw new Error('This token can read the repository but not write to it. Give it Contents: Read and write.'); }
-    this.private = info.private; this.shas = {}; this.dirty = new Set(); this.save(); await this.sync();
+    this.private = info.private; this.shas = {}; this.dirty = new Set(); this.fullAt = 0; this.checking = true; this.save(); await this.sync();
     return info;
   },
-  disconnect() { this.cfg = null; this.shas = {}; this.dirty = new Set(); clearTimeout(this.timer); KV.del('m:~hub'); this.set('off'); },
-  mark(k) { if (!this.cfg) return; const f = this.fileOf(k); if (!f) return; this.dirty.add(f); this.ver[f] = (this.ver[f] || 0) + 1; this.schedule(8000); if (this.state === 'synced') this.set('idle'); },
-  schedule(ms) { if (!this.cfg) return; clearTimeout(this.timer); this.timer = setTimeout(() => this.sync(), ms); },
-  async sync() {
+  disconnect() { this.cfg = null; this.shas = {}; this.dirty = new Set(); clearTimeout(this.timer); this.due = 0; KV.del('m:~hub'); try { localStorage.removeItem('basis:m:~dirty'); } catch (e) {} this.set('off'); },
+  mark(k) {
+    if (!this.cfg) return; const f = this.fileOf(k); if (!f) return;
+    const fresh = !this.dirty.has(f); this.dirty.add(f); this.ver[f] = (this.ver[f] || 0) + 1;
+    if (fresh) this.save(); // remember that this file needs uploading, even if the app is closed before it goes out
+    this.soon(); if (this.state === 'synced') this.set('idle');
+  },
+  // Upload shortly after a change, but while changes keep coming no more often than every `gap` ms.
+  soon() { const now = tnow(), at = Math.max(now + this.wait, this.began + this.gap); if (!this.due || this.due > at) this.schedule(at - now); },
+  schedule(ms) { if (!this.cfg) return; clearTimeout(this.timer); this.due = tnow() + ms; this.timer = setTimeout(() => { this.due = 0; this.sync(); }, ms); },
+  async sync(quiet) { // quiet: a background check that leaves the status alone unless there is something to do
     if (!this.cfg) return;
     if (this.busy) { this.again = true; return; }
-    this.busy = true; clearTimeout(this.timer); this.set('syncing'); flushLocal();
+    this.busy = true; clearTimeout(this.timer); this.due = 0; this.began = tnow(); flushLocal();
+    if (!quiet || this.dirty.size) this.set('syncing');
+    const checking = this.checking; this.checking = false;
     const b64 = s => { const u = new TextEncoder().encode(s); let o = ''; for (let i = 0; i < u.length; i += 0x8000) o += String.fromCharCode.apply(null, u.subarray(i, i + 0x8000)); return btoa(o); };
     try {
       for (let attempt = 0; attempt < 5; attempt++) {
@@ -1009,14 +1049,33 @@ const Hub = {
         for (const name in remote) { const m = /^deck-(.+)\.json$/.exec(name); if (m && (meta().decks[m[1]] || {}).del && !this.group(name)) { await this.req('DELETE', '/contents/data/' + name, { message: 'Basis: remove deck', sha: remote[name] }); delete this.shas[name]; } }
         break;
       }
-      this.last = tnow(); this.err = ''; this.set(this.dirty.size ? 'idle' : 'synced');
-    } catch (e) { this.err = e.message || String(e); this.set(e.auth ? 'auth' : 'error'); if (!e.auth) this.schedule(60000); }
+      this.last = tnow(); this.err = ''; if (checking) this.fullAt = this.last; this.set(this.dirty.size ? 'idle' : 'synced');
+    } catch (e) {
+      if (checking) this.checking = true;
+      const cut = e.name === 'AbortError';
+      if (!(cut && this.again)) { // a request cut off on purpose by wake() is simply run again below
+        this.err = cut ? 'GitHub did not answer in time.' : /failed to fetch|load failed|networkerror/i.test(e.message || '') ? 'Could not reach GitHub.' : (e.message || String(e));
+        this.set(e.auth ? 'auth' : 'error'); if (!e.auth) this.schedule(60000);
+      }
+    }
     this.busy = false; this.save();
-    if (this.again || (this.dirty.size && this.state !== 'auth' && this.state !== 'error')) { this.again = false; this.schedule(4000); }
+    if (this.again) { this.again = false; if (this.state !== 'auth') this.schedule(1000); }
+    else if (this.dirty.size && this.state !== 'auth' && this.state !== 'error') this.soon();
+  },
+  // Called when the app comes back into view: check GitHub now instead of waiting for the next poll. A sync
+  // that was running when the app went out of view may be frozen, so it is cut off and started again.
+  wake() {
+    if (!this.cfg || document.visibilityState !== 'visible') return;
+    if (this.busy) { if (this.hid >= this.began && tnow() - this.hid > 3000 && this.ctl) { this.again = true; this.ctl.abort(); } return; }
+    if (tnow() - this.began > 8000) this.schedule(200);
   }
 };
 addEventListener('online', () => Hub.schedule(1000));
-document.addEventListener('visibilitychange', () => { if (!Hub.cfg) return; if (document.visibilityState === 'hidden') { if (Hub.dirty.size) Hub.sync(); } else if (tnow() - Hub.last > 60000) Hub.schedule(300); });
+addEventListener('focus', () => Hub.wake());
+addEventListener('pageshow', () => Hub.wake());
+document.addEventListener('visibilitychange', () => { if (!Hub.cfg) return; if (document.visibilityState === 'hidden') { if (Hub.dirty.size) Hub.sync(); Hub.hid = tnow(); } else Hub.wake(); });
+// The poll: while the app is open and in view, look at GitHub every `poll` ms for work done on other devices.
+setInterval(() => { if (Hub.cfg && !Hub.busy && Hub.state !== 'auth' && document.visibilityState === 'visible' && navigator.onLine !== false && tnow() - Hub.began >= Hub.poll) Hub.sync(true); }, 1000);
 
 // ---------- Ben, the mascot: a small W-8BEN with a face ----------
 function ben(mood, size) {
@@ -1054,17 +1113,39 @@ function render() {
   m.innerHTML = VIEW === 'study' ? vStudy() : VIEW === 'browse' ? vBrowse() : VIEW === 'stats' ? vStats() : VIEW === 'library' ? vLibrary() : VIEW === 'read' ? vRead() : vToday();
   if (VIEW === 'study' && SESSION && SESSION.cur) { fillMedia(m, SESSION.cur.deck); const t = $('#typed'); if (t) t.focus({ preventScroll: true }); }
   else if (VIEW === 'browse' && BROWSE.open) fillMedia(m, BROWSE.deck);
+  if (NEWER && VIEW !== 'study') m.insertAdjacentHTML('afterbegin', '<div class="update" role="status"><span>A newer version of Basis is ready.</span><button class="btn sm ink" data-act="reload" type="button">Reload</button></div>');
   if (VIEW === 'read' && READER.jump !== null) { const j = READER.jump; READER.jump = null; scrollTo(0, j); } else if (VIEW !== 'study') scrollTo(0, y);
+  paintSync();
 }
+// ---------- newer build ----------
+// A tab or Home Screen app that stays open keeps running the build it loaded, so its deck list can fall behind
+// another device's. The hosted copy publishes its build time in version.json; this compares the two.
+const BUILT = 1798182700877; let NEWER = false, verAt = 0;
+function reloadMark(built) { try { if (built) sessionStorage.setItem('basis:reloaded', built + ':' + tnow()); const p = (sessionStorage.getItem('basis:reloaded') || '0:0').split(':'); return { built: +p[0], at: +p[1] }; } catch (e) { return null; } }
+async function checkVersion(mayReload) {
+  if (!BUILT || NEWER || !/^https?:$/.test(location.protocol) || !Hub.available() || !document.querySelector('link[rel="manifest"]') || navigator.onLine === false || tnow() - verAt < 60000) return;
+  verAt = tnow();
+  try {
+    const r = await fetch('version.json', { cache: 'no-store' }); if (!r.ok) return;
+    const j = await r.json(); if (!(j && j.built > BUILT)) return;
+    const was = reloadMark(); if (!was) return;
+    if (was.built === j.built && tnow() - was.at < 15 * MIN) return; // already reloaded for this build; the host is still handing out the old page
+    if (mayReload && VIEW === 'today' && !SESSION && $('#modal').hidden) { reloadMark(j.built); flushLocal(); location.reload(); return; }
+    NEWER = j.built; refreshSoon();
+  } catch (e) {}
+}
+addEventListener('pageshow', () => checkVersion(true));
+document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') checkVersion(true); });
 function paintSync() {
   const el = $('#syncChip'); if (!el) return;
   const map = Hub.cfg ? ({ idle: ['busy', 'Changes to sync'], syncing: ['busy', 'Syncing'], synced: ['ok', 'Synced'], error: ['bad', 'Sync error'], auth: ['bad', 'Token rejected'] }[Hub.state] || ['', Hub.state])
     : ({ local: ['', 'This device only'], connecting: ['busy', 'Connecting'], waiting: ['busy', 'Offline, saved here'], synced: ['ok', 'Synced'], saving: ['busy', 'Saving'], retry: ['busy', 'Retrying'], error: ['bad', 'Sync error'], full: ['bad', 'Storage full'] }[Cloud.state] || ['', Cloud.state]);
-  el.className = 'sync ' + map[0]; el.lastElementChild.textContent = map[1];
+  const at = Hub.cfg && Hub.state === 'synced' && Hub.last ? ' ' + new Date(Hub.last).toLocaleTimeString(undefined, { hour: 'numeric', minute: '2-digit' }) : '';
+  document.querySelectorAll('#syncChip, #syncChipM').forEach(c => { c.className = 'sync ' + (c.id === 'syncChipM' ? 'mini ' : '') + map[0]; c.lastElementChild.textContent = map[1] + at; });
   const live = $('#syncLive'); if (live) live.textContent = syncText();
 }
 function syncText() {
-  if (Hub.cfg) { const at = Hub.last ? new Date(Hub.last).toLocaleTimeString(undefined, { hour: 'numeric', minute: '2-digit' }) : ''; return { idle: 'Connected to ' + Hub.cfg.repo + '. Changes on this device will sync in a few seconds.', syncing: 'Syncing with ' + Hub.cfg.repo + '.', synced: 'Synced with ' + Hub.cfg.repo + (at ? ' at ' + at : '') + '. Any device connected to the same repository shares your decks and progress.', error: 'Sync failed: ' + Hub.err + ' Reviews are saved on this device and Basis will try again in a minute.', auth: Hub.err + ' Create a new token and reconnect. Reviews are saved on this device meanwhile.' }[Hub.state] || ''; }
+  if (Hub.cfg) { const at = Hub.last ? new Date(Hub.last).toLocaleTimeString(undefined, { hour: 'numeric', minute: '2-digit' }) : ''; return { idle: 'Connected to ' + Hub.cfg.repo + '. Changes on this device upload within ' + Math.round(Hub.gap / 1000) + ' seconds, and at once when a session ends.', syncing: 'Syncing with ' + Hub.cfg.repo + '.', synced: 'Synced with ' + Hub.cfg.repo + (at ? ' at ' + at : '') + '. While it is open, Basis checks for work from your other devices every ' + Math.round(Hub.poll / 1000) + ' seconds. Any device connected to the same repository shares your decks and progress.', error: 'Sync failed: ' + Hub.err + ' Reviews are saved on this device and Basis will try again in a minute.', auth: Hub.err + ' Create a new token and reconnect. Reviews are saved on this device meanwhile.' }[Hub.state] || ''; }
   return { local: 'Progress is stored in this browser only.', connecting: 'Connecting to your private storage.', waiting: 'Cannot reach your storage right now. Reviews are saved on this device and will upload when it answers.', synced: 'Synced. Open this page on any device signed in to your Claude account and your decks and progress are there.', saving: 'Saving your latest changes.', retry: 'A save failed (' + Cloud.err + '). Trying again shortly.', error: 'Sync stopped (' + Cloud.err + '). Reviews are saved on this device. Reload to reconnect.', full: 'Your storage is full. Delete an imported deck to resume syncing.' }[Cloud.state] || '';
 }
 let toastTimer = 0;
@@ -1089,7 +1170,7 @@ function vToday() {
   const p = todo ? 'About ' + plural(est, 'minute') + '. ' + (due ? plural(due, 'review') + ', ' : '') + plural(nw, 'new card') + (lrn ? ', ' + lrn + ' in learning' : '') + '.' + (later ? ' ' + later + ' more come back later today.' : '') : tc.all.tot ? 'You reviewed ' + plural(tc.all.tot, 'card') + ' today. ' + (later ? plural(later, 'card') + ' will come back later today.' : 'Come back tomorrow, or cram a topic below.') : 'Add a deck in Library, or raise the daily new-card limit.';
   const wk = []; for (let i = 13; i >= 0; i--) { const k = dayKey(tnow() - i * DAY); let n = 0; const o = D['l:' + k] || {}; for (const e in o) if (o[e]) n++; wk.push({ k, n }); }
   const mx = Math.max(1, ...wk.map(x => x.n));
-  return head('Today', 'Form BASIS &middot; Spaced repetition<br>' + new Date().toLocaleDateString(undefined, { weekday: 'long', month: 'long', day: 'numeric' }))
+  return head('Today', 'Form BASIS &middot; Spaced repetition<br>' + new Date().toLocaleDateString(undefined, { weekday: 'long', month: 'long', day: 'numeric' }) + '<button class="sync mini" id="syncChipM" data-act="go-sync" type="button"><i></i><span></span></button>')
     + '<section class="hero">' + ben(mood, 74) + '<div class="bubble"><h2>' + esc(h2) + '</h2><p>' + esc(p) + '</p></div>'
     + (todo ? '<button class="btn pri" data-act="study" data-deck="*">Study ' + (decks.length > 1 ? 'all' : 'now') + '</button>' : '') + '</section>'
     + '<div class="lines"><div class="line">' + fl(1, 'Reviews due') + '<b>' + due + '</b><small>' + (lrn ? lrn + ' more in learning' : later ? later + ' more later today' : 'scheduled for today') + '</small></div>'
@@ -1144,6 +1225,7 @@ function rate(g) {
   const S = SESSION; if (!S || !S.cur || !S.revealed) return;
   if (S.mode === 'cram' && g !== 1) g = 3;
   answer(S, g); render();
+  if (!S.cur && S.mode !== 'cram') Hub.schedule(300); // session over: upload now instead of waiting
 }
 function reveal() { const S = SESSION; if (!S || !S.cur || S.revealed) return; const t = $('#typed'); if (t) S.typed = t.value.trim(); S.revealed = true; render(); }
 
@@ -1277,7 +1359,8 @@ function vLibrary() {
 
 function syncPanel(cloud) {
   const files = '<div class="row" style="margin-top:12px"><button class="btn" data-act="save-sync">Save sync file</button><button class="btn" data-act="pick">Load sync file</button></div>';
-  if (cloud) return '<ol class="steps muted"><li>Open this same page on your other device while signed in to Claude.</li><li>Study on either device. The other catches up within seconds when it is open, or the next time you open it.</li></ol>' + files;
+  if (cloud) return '<ol class="steps muted"><li>Open this same page on your other device while signed in to Claude.</li><li>Study on either device. The other catches up within seconds when it is open, or the next time you open it.</li></ol>'
+    + '<p class="muted" style="margin:10px 0 0"><b>This copy inside Claude keeps its own progress.</b> It does not share progress with a copy of Basis at your own web address that syncs through GitHub. To carry progress from one to the other, save a sync file in one and load it in the other. Histories are merged, never overwritten.</p>' + files;
   if (Hub.cfg) return '<div class="row"><button class="btn ink" data-act="hub-sync">Sync now</button><button class="btn" data-act="hub-copy">Copy token for another device</button><button class="btn" data-act="hub-off">Disconnect this device</button></div>' + installHint() + '<details class="tbl" style="margin-top:12px"><summary>Move a sync file by hand instead</summary>' + files + '</details>';
   return '<p class="muted" style="margin:0 0 10px">Connect a private GitHub repository and every device you connect to it stays in step automatically. The token is stored only in this browser and is sent only to GitHub.</p>'
     + '<ol class="steps muted"><li>Have a private repository for your progress, for example <span class="mono">yourname/basis-sync</span>. It can be empty.</li><li><a href="https://github.com/settings/personal-access-tokens/new" target="_blank" rel="noopener noreferrer">Create a fine-grained token</a>: Repository access, Only select repositories, pick that repository. Permissions, Contents, Read and write.</li><li>Enter both here. Repeat this step once on each device.</li></ol>'
@@ -1376,7 +1459,8 @@ const ACT = {
   undo() { if (SESSION && undo(SESSION)) render(); },
   exit() { SESSION = null; go('today'); }, home() { SESSION = null; go('today'); }, 'go-stats'() { SESSION = null; go('stats'); },
   'go-sync'() { go('library'); },
-  'hub-sync'() { Hub.sync(); },
+  'hub-sync'() { Hub.full(); },
+  reload() { reloadMark(NEWER); flushLocal(); location.reload(); },
   'hub-copy'() {
     const t = Hub.cfg && Hub.cfg.token; if (!t) return;
     const manual = () => modal('<h2>Your token</h2><p class="muted">Select and copy it, then paste it into Basis on your other device with the repository <b>' + esc(Hub.cfg.repo) + '</b>.</p><input type="text" readonly value="' + esc(t) + '" onfocus="this.select()"><div class="row"><button class="btn ink" data-act="close">Done</button></div>');
@@ -1466,6 +1550,7 @@ document.addEventListener('pointerdown', e => { const el = e.target.closest && e
   try { if (navigator.storage && navigator.storage.persist) navigator.storage.persist(); } catch (e) {}
   if ('serviceWorker' in navigator && (location.protocol === 'https:' || location.hostname === 'localhost') && Hub.available() && document.querySelector('link[rel="manifest"]')) navigator.serviceWorker.register('sw.js').catch(() => {});
   setInterval(() => { if (VIEW === 'today' && document.visibilityState === 'visible') refreshSoon(); }, 60000);
+  setInterval(() => { if (document.visibilityState === 'visible') checkVersion(false); }, 20 * MIN);
 })();
 
 </script>
