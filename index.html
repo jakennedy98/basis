@@ -1120,7 +1120,7 @@ function render() {
 // ---------- newer build ----------
 // A tab or Home Screen app that stays open keeps running the build it loaded, so its deck list can fall behind
 // another device's. The hosted copy publishes its build time in version.json; this compares the two.
-const BUILT = 1798182700877; let NEWER = false, verAt = 0;
+const BUILT = 1798182875899; let NEWER = false, verAt = 0;
 function reloadMark(built) { try { if (built) sessionStorage.setItem('basis:reloaded', built + ':' + tnow()); const p = (sessionStorage.getItem('basis:reloaded') || '0:0').split(':'); return { built: +p[0], at: +p[1] }; } catch (e) { return null; } }
 async function checkVersion(mayReload) {
   if (!BUILT || NEWER || !/^https?:$/.test(location.protocol) || !Hub.available() || !document.querySelector('link[rel="manifest"]') || navigator.onLine === false || tnow() - verAt < 60000) return;
@@ -1139,7 +1139,7 @@ document.addEventListener('visibilitychange', () => { if (document.visibilitySta
 function paintSync() {
   const el = $('#syncChip'); if (!el) return;
   const map = Hub.cfg ? ({ idle: ['busy', 'Changes to sync'], syncing: ['busy', 'Syncing'], synced: ['ok', 'Synced'], error: ['bad', 'Sync error'], auth: ['bad', 'Token rejected'] }[Hub.state] || ['', Hub.state])
-    : ({ local: ['', 'This device only'], connecting: ['busy', 'Connecting'], waiting: ['busy', 'Offline, saved here'], synced: ['ok', 'Synced'], saving: ['busy', 'Saving'], retry: ['busy', 'Retrying'], error: ['bad', 'Sync error'], full: ['bad', 'Storage full'] }[Cloud.state] || ['', Cloud.state]);
+    : ({ local: ['', 'This device only'], connecting: ['busy', 'Connecting'], waiting: ['busy', 'Offline, saved here'], synced: ['ok', 'Claude copy, synced'], saving: ['busy', 'Claude copy, saving'], retry: ['busy', 'Retrying'], error: ['bad', 'Sync error'], full: ['bad', 'Storage full'] }[Cloud.state] || ['', Cloud.state]);
   const at = Hub.cfg && Hub.state === 'synced' && Hub.last ? ' ' + new Date(Hub.last).toLocaleTimeString(undefined, { hour: 'numeric', minute: '2-digit' }) : '';
   document.querySelectorAll('#syncChip, #syncChipM').forEach(c => { c.className = 'sync ' + (c.id === 'syncChipM' ? 'mini ' : '') + map[0]; c.lastElementChild.textContent = map[1] + at; });
   const live = $('#syncLive'); if (live) live.textContent = syncText();
