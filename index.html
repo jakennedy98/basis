@@ -256,6 +256,17 @@ details.tbl table{border-collapse:collapse;margin-top:6px;width:100%} details.tb
 .btn.tog i{width:8px;height:8px;border-radius:50%;background:var(--s1);flex:none}
 .btn.tog.is-off{color:var(--ink2)} .btn.tog.is-off i{background:transparent;box-shadow:inset 0 0 0 1.5px var(--ink2)}
 .set .holdall{grid-column:1/-1;gap:8px;margin-top:2px}
+/* how the daily total of new cards is divided */
+.set .splitbox{grid-column:1/-1;margin-top:4px}
+.set .splitbox p{margin:0 0 8px;font-size:13px}
+.set .splitbox p.fine{margin:8px 0 0;font-size:12.5px}
+.split{display:grid;grid-template-columns:minmax(0,1fr) auto minmax(62px,auto);gap:8px 12px;align-items:center;margin:0 0 10px}
+.split label{min-width:0;font-weight:500}
+.split .pc{display:inline-flex;align-items:center;gap:6px;color:var(--ink2)}
+.set .split input[type=number]{width:68px}
+.set .split small{grid-column:auto;text-align:right;font-variant-numeric:tabular-nums}
+.set #splitSum{grid-column:auto}
+.set #splitSum.bad{color:var(--again,#c0392b)}
 @media (min-width:761px){.deck .acts{max-width:330px;justify-content:flex-end}}
 
 </style>
@@ -614,21 +625,59 @@ function streak() { let n = 0, t = tnow(); if (!hasLog(dayKey(t))) t -= DAY; whi
 function hasLog(day) { const o = D['l:' + day]; if (!o) return false; for (const e in o) if (o[e]) return true; return false; }
 
 // ---------- queue and session ----------
+// ---------- new cards: one daily total, divided among the decks that are switched on ----------
+// Whole cards in proportion to weight (highest averages, Webster), never above an item's cap.
+function apportion(total, items) {
+  const out = {}; let room = 0; items.forEach(x => { out[x.id] = 0; if (x.w > 0) room += Math.max(0, x.cap); });
+  for (let left = Math.min(total, room); left > 0; left--) {
+    let best = null, bv = Infinity;
+    items.forEach(x => { if (!(x.w > 0) || out[x.id] >= x.cap) return; const v = (out[x.id] + 0.5) / x.w; if (v < bv - 1e-9) { bv = v; best = x; } });
+    if (!best) break; out[best.id]++;
+  }
+  return out;
+}
+// Today's plan for every deck: { on, live, unseen, done, w, quota, left }.
+// "New cards per day" is the total for the day. It is divided among the decks that are on and still have unseen
+// cards: evenly, or by the share set for a deck. A deck that is on with no share of its own weighs the average of
+// the shares that are set, so it gets an even part. Cards a deck already took today count against its own part
+// only, so "Learn 10 more" in one deck never takes from another.
+const PLANS = new WeakMap();
+function newPlan(tc) {
+  tc = tc || todayCounts(); if (PLANS.has(tc)) return PLANS.get(tc);
+  const m = meta().decks, rows = deckList().map(d => {
+    const on = !held(d.id), done = (tc[d.id] || {}).n || 0; let unseen = 0;
+    if (on) cardsOf(d.id).forEach(c => { const s = getSt(d.id, c.id); if (!s.susp && s.st === 0) unseen++; });
+    return { id: d.id, on, done, unseen, set: Math.max(0, +(m[d.id] || {}).share || 0), cap: done + unseen, live: on && unseen > 0 };
+  });
+  const inPlay = rows.filter(r => r.live || r.done > 0), fixed = inPlay.filter(r => r.set > 0), auto = fixed.length ? fixed.reduce((a, r) => a + r.set, 0) / fixed.length : 1;
+  inPlay.forEach(r => { r.w = r.set || auto; });
+  const quota = apportion(settings().newPerDay, inPlay), plan = {};
+  rows.forEach(r => { const q = quota[r.id] || 0; plan[r.id] = { on: r.on, live: r.live, unseen: r.unseen, done: r.done, w: r.w || 0, quota: q, left: r.live ? Math.max(0, Math.min(r.unseen, q - r.done)) : 0 }; });
+  PLANS.set(tc, plan); return plan;
+}
+// The decks that take new cards, each with its percentage (whole numbers that add up to 100) and cards a day.
+function newSplit(tc) {
+  const plan = newPlan(tc), live = deckList().filter(d => plan[d.id].live), it = cap => live.map(d => ({ id: d.id, w: plan[d.id].w, cap: cap(plan[d.id]) }));
+  const pc = apportion(100, it(() => 100)), per = apportion(settings().newPerDay, it(x => x.unseen + x.done));
+  return live.map(d => ({ id: d.id, name: d.name, pct: pc[d.id], perDay: per[d.id], custom: +(meta().decks[d.id] || {}).share > 0 }));
+}
 function deckCounts(deck, tc) {
-  const now = tnow(), cfg = settings(), t = (tc || todayCounts())[deck] || { n: 0, r: 0 };
+  tc = tc || todayCounts();
+  const now = tnow(), cfg = settings(), t = tc[deck] || { n: 0, r: 0 }, plan = newPlan(tc)[deck];
   let nw = 0, lrn = 0, later = 0, due = 0, total = 0, seen = 0, rsum = 0, susp = 0; const eod = FSRS.dayStart(now) + DAY;
   cardsOf(deck).forEach(c => { const s = getSt(deck, c.id); total++; if (s.susp) { susp++; return; } if (s.st === 0) nw++; else { seen++; rsum += retr(s, now); if (s.st === 2) { if (s.due <= now) due++; } else if (s.due <= now + LEARN_AHEAD) lrn++; else if (s.due < eod) later++; } });
   const hold = held(deck);
-  return { total, susp, later, hold, newAll: nw, nw: hold ? 0 : Math.min(nw, Math.max(0, cfg.newPerDay - t.n)), lrn, due: Math.min(due, Math.max(0, cfg.maxRev - t.r)), seen, mastery: total ? rsum / total : 0 };
+  return { total, susp, later, hold, newAll: nw, nw: plan ? plan.left : 0, quota: plan ? plan.quota : 0, lrn, due: Math.min(due, Math.max(0, cfg.maxRev - t.r)), seen, mastery: total ? rsum / total : 0 };
 }
 function buildSession(deckIds, opt) {
   opt = opt || {};
   const now = tnow(), cfg = settings(), tc = todayCounts();
   const S = { mode: opt.mode || 'review', decks: deckIds, learn: [], rev: [], neu: [], done: 0, again: 0, ok: 0, start: now, hist: [], cur: null, shown: 0, revealed: false, n: 0, title: opt.title || '' };
   if (S.mode === 'cram') { S.rev = opt.cards.slice(); if (opt.shuffle) shuffle(S.rev); S.total = S.rev.length; return S; }
-  const open = deckIds.filter(d => !held(d)).length || 1;
+  const plan = newPlan(tc), live = deckIds.filter(d => plan[d] && plan[d].live);
+  const extra = opt.extraNew ? apportion(opt.extraNew, live.map(d => ({ id: d, w: plan[d].w, cap: plan[d].unseen - plan[d].left }))) : {}; // beyond today's total, for the decks in this session
   deckIds.forEach(deck => {
-    const t = tc[deck] || { n: 0, r: 0 }; let nl = held(deck) ? 0 : Math.max(0, cfg.newPerDay - t.n) + Math.ceil((opt.extraNew || 0) / open), rl = Math.max(0, cfg.maxRev - t.r);
+    const t = tc[deck] || { n: 0, r: 0 }; let nl = plan[deck] ? plan[deck].left + (extra[deck] || 0) : 0, rl = Math.max(0, cfg.maxRev - t.r);
     const rev = [];
     cardsOf(deck).forEach(c => {
       const s = getSt(deck, c.id); if (s.susp) return;
@@ -719,6 +768,7 @@ function addCard(deck, fields) {
 function deleteDeck(id) { const m = meta().decks; m[id] = Object.assign({}, m[id], { del: 1, mod: tnow() }); if (BUILTIN[id]) m[id].name = m[id].name || BUILTIN[id].name; touch('meta'); purgeDeleted(true); invalidate(id); }
 function restoreDeck(id) { const m = meta().decks; m[id] = Object.assign({}, m[id], { del: 0, mod: tnow() }); touch('meta'); invalidate(id); }
 function setHold(id, hold) { const m = meta().decks; m[id] = Object.assign({}, m[id], { hold: hold ? 1 : 0, mod: tnow() }); touch('meta'); }
+function setShare(id, share) { const m = meta().decks; m[id] = Object.assign({}, m[id], { share: share > 0 ? share : 0, mod: tnow() }); touch('meta'); } // 0 = no share of its own (even split)
 function resetDeck(id) { cardsOf(id).forEach(c => { const s = getSt(id, c.id); if (s.mod) setSt(id, c.id, NEWST()); }); }
 function exportAll() { const docs = {}; Object.keys(D).forEach(k => { if (k[0] !== 'm' || k === 'meta') docs[k] = D[k]; }); return { basis: 1, kind: 'sync', at: tnow(), docs }; }
 function importSync(obj) {
@@ -1132,7 +1182,7 @@ function render() {
 // ---------- newer build ----------
 // A tab or Home Screen app that stays open keeps running the build it loaded, so its deck list can fall behind
 // another device's. The hosted copy publishes its build time in version.json; this compares the two.
-const BUILT = 1798301863725; let NEWER = false, verAt = 0;
+const BUILT = 1798304044242; let NEWER = false, verAt = 0;
 function reloadMark(built) { try { if (built) sessionStorage.setItem('basis:reloaded', built + ':' + tnow()); const p = (sessionStorage.getItem('basis:reloaded') || '0:0').split(':'); return { built: +p[0], at: +p[1] }; } catch (e) { return null; } }
 async function checkVersion(mayReload) {
   if (!BUILT || NEWER || !/^https?:$/.test(location.protocol) || !Hub.available() || !document.querySelector('link[rel="manifest"]') || navigator.onLine === false || tnow() - verAt < 60000) return;
@@ -1176,7 +1226,7 @@ const deckName = id => { const d = deckList().find(x => x.id === id); return d ?
 function vToday() {
   const tc = todayCounts(), decks = deckList(); let due = 0, nw = 0, lrn = 0;
   let later = 0; const rows = decks.map(d => { const c = deckCounts(d.id, tc); due += c.due; nw += c.nw; lrn += c.lrn; later += c.later; return { d, c }; });
-  const off = rows.filter(r => r.c.hold).length;
+  const off = rows.filter(r => r.c.hold).length, live = rows.filter(r => !r.c.hold && r.c.newAll > 0).length;
   const todo = due + nw + lrn, spc = tc.all.tot > 4 ? tc.all.ms / tc.all.tot / 1000 : 14, est = Math.max(1, Math.round(todo * spc / 60)), st = streak();
   const mood = todo ? 'idle' : tc.all.tot ? 'proud' : 'sleepy';
   const h2 = todo ? plural(todo, 'card') + ' ready' : tc.all.tot ? 'Filed for today' : decks.length ? 'Nothing due' : 'No decks yet';
@@ -1187,7 +1237,7 @@ function vToday() {
     + '<section class="hero">' + ben(mood, 74) + '<div class="bubble"><h2>' + esc(h2) + '</h2><p>' + esc(p) + '</p></div>'
     + (todo ? '<button class="btn pri" data-act="study" data-deck="*">Study ' + (decks.length > 1 ? 'all' : 'now') + '</button>' : '') + '</section>'
     + '<div class="lines"><div class="line">' + fl(1, 'Reviews due') + '<b>' + due + '</b><small>' + (lrn ? lrn + ' more in learning' : later ? later + ' more later today' : 'scheduled for today') + '</small></div>'
-    + '<div class="line">' + fl(2, 'New today') + '<b>' + nw + '</b><small>limit ' + settings().newPerDay + ' per deck' + (off ? ', off for ' + plural(off, 'deck') : '') + '</small></div>'
+    + '<div class="line">' + fl(2, 'New today') + '<b>' + nw + '</b><small>limit ' + settings().newPerDay + ' a day' + (live ? ', from ' + plural(live, 'deck') : !decks.length ? '' : off === decks.length ? ', every deck is off' : ', no new cards left') + '</small></div>'
     + '<div class="line">' + fl(3, 'Done today') + '<b>' + tc.all.tot + '</b><small>' + (tc.all.tot ? pct(tc.all.ok / tc.all.tot) + ' recalled' : 'no reviews yet') + '</small></div>'
     + '<div class="line">' + fl(4, 'Streak') + '<b>' + st + '</b><small>' + (st === 1 ? 'day' : 'days') + ' in a row</small></div></div>'
     + '<section class="sec">' + fl('A', 'Decks') + '<div class="decks">' + (rows.map(({ d, c }) => {
@@ -1352,6 +1402,34 @@ function vStats() {
   return h;
 }
 
+// ---------- how the daily total of new cards is divided ----------
+function splitHtml() {
+  const rows = newSplit(), n = settings().newPerDay;
+  if (!rows.length) return '<p class="muted">' + (deckList().some(d => !held(d.id)) ? 'No deck that is switched on has new cards left.' : 'New cards are switched off for every deck. Switch one on from Today.') + '</p>';
+  if (rows.length === 1) return '<p class="muted">' + (n ? 'All ' + n + ' come' : 'They would all come') + ' from ' + esc(rows[0].name) + ', the only deck taking new cards. Switch another deck on from Today to divide them.</p>';
+  return '<form id="splitForm" novalidate><p class="muted">Divided among the ' + rows.length + ' decks taking new cards' + (rows.some(r => r.custom) ? ', by the shares you set.' : ', evenly. Change a share to weight one deck more.') + '</p><div class="split">'
+    + rows.map(r => '<label for="sh-' + esc(r.id) + '">' + esc(r.name) + '</label><span class="pc"><input class="inp num" type="number" inputmode="numeric" id="sh-' + esc(r.id) + '" data-share="' + esc(r.id) + '" min="0" max="100" step="1" value="' + r.pct + '" aria-label="Share of new cards for ' + esc(r.name) + ', percent">%</span><small>' + r.perDay + ' a day</small>').join('')
+    + '</div><div class="row"><button class="btn sm ink" type="submit">Save split</button><button class="btn sm" type="button" data-act="split-even">Split evenly</button><small id="splitSum" role="status">Adds up to 100%.</small></div>'
+    + '<p class="muted fine">Shares have to add up to 100. A deck you switch on later gets an even share. A share of 0 switches that deck\'s new cards off.</p></form>';
+}
+function splitRead() { return Array.from(document.querySelectorAll('#splitForm [data-share]')).map(el => ({ id: el.dataset.share, el, v: Math.max(0, Math.min(100, Math.round(+el.value) || 0)) })); }
+function splitLive(from) { // while typing: with two decks the other one follows; show the total and what each deck would get
+  const rows = splitRead(); if (!rows.length) return;
+  if (rows.length === 2 && from) { const me = rows.find(r => r.el === from), o = rows.find(r => r.el !== from); if (me && o) { o.v = 100 - me.v; o.el.value = o.v; } }
+  const sum = rows.reduce((a, r) => a + r.v, 0), plan = newPlan(), per = apportion(settings().newPerDay, rows.map(r => ({ id: r.id, w: r.v, cap: plan[r.id] ? plan[r.id].unseen + plan[r.id].done : 0 })));
+  rows.forEach(r => { const out = r.el.closest('.pc').nextElementSibling; if (out) out.textContent = r.v ? per[r.id] + ' a day' : 'off'; });
+  const out = $('#splitSum'), btn = $('#splitForm button[type=submit]');
+  if (out) { out.textContent = sum === 100 ? 'Adds up to 100%.' : 'Adds up to ' + sum + '%. It has to be 100.'; out.classList.toggle('bad', sum !== 100); }
+  if (btn) btn.disabled = sum !== 100;
+}
+function saveSplit() {
+  const rows = splitRead(), sum = rows.reduce((a, r) => a + r.v, 0); if (!rows.length) return;
+  if (sum !== 100) { toast('The shares have to add up to 100'); return; }
+  const even = apportion(100, rows.map(r => ({ id: r.id, w: 1, cap: 100 }))), flat = rows.every(r => r.v === even[r.id]);
+  rows.forEach(r => { setShare(r.id, flat ? 0 : r.v); if (!r.v) setHold(r.id, true); });
+  toast(flat ? 'New cards are split evenly' : 'Split saved'); render();
+}
+
 // ---------- Library ----------
 function vLibrary() {
   const decks = deckList(), cfg = settings(), m = meta().decks, gone = Object.keys(BUILTIN).filter(id => m[id] && m[id].del), cloud = !Hub.available();
@@ -1362,7 +1440,7 @@ function vLibrary() {
     + '<section class="sec">' + fl('C', 'Your decks') + '<div class="decks">' + decks.map(d => '<div class="deck"><div><h3>' + esc(d.name) + '</h3><div class="sub">' + plural(cardsOf(d.id).length, 'card') + (d.builtin ? ' &middot; built in' : '') + '</div></div><div></div><div class="row"><button class="btn sm" data-act="rename" data-deck="' + esc(d.id) + '">Rename</button><button class="btn sm" data-act="export" data-deck="' + esc(d.id) + '">Export</button><button class="btn sm" data-act="reset-deck" data-deck="' + esc(d.id) + '">Reset progress</button><button class="btn sm danger" data-act="del-deck" data-deck="' + esc(d.id) + '">Delete</button></div></div>').join('')
     + gone.map(id => '<div class="deck"><div><h3 class="muted">' + esc(BUILTIN[id].name) + '</h3><div class="sub">built-in deck, removed</div></div><div></div><div class="row"><button class="btn sm" data-act="restore" data-deck="' + esc(id) + '">Restore</button></div></div>').join('') + '</div></section>'
     + '<section class="sec">' + fl('D', 'Settings') + '<div class="panel">'
-    + '<div class="set"><label for="setNew"><b>New cards per day</b></label><input class="inp num" type="number" id="setNew" min="0" max="500" value="' + cfg.newPerDay + '"><small>Per deck. Each new card adds reviews for weeks afterward, so raise this slowly. To learn one deck at a time, switch new cards off for the other decks on Today.</small><div class="row holdall"><button class="btn sm" data-act="hold-all" data-hold="1">New cards off for every deck</button><button class="btn sm" data-act="hold-all" data-hold="0">On for every deck</button></div></div>'
+    + '<div class="set"><label for="setNew"><b>New cards per day</b></label><input class="inp num" type="number" id="setNew" min="0" max="500" value="' + cfg.newPerDay + '"><small>In total, across every deck that has new cards switched on. Each new card adds reviews for weeks afterward, so raise this slowly.</small><div class="splitbox" id="splitBox">' + splitHtml() + '</div><div class="row holdall"><button class="btn sm" data-act="hold-all" data-hold="1">New cards off for every deck</button><button class="btn sm" data-act="hold-all" data-hold="0">On for every deck</button></div></div>'
     + '<div class="set"><label for="setRev"><b>Maximum reviews per day</b></label><input class="inp num" type="number" id="setRev" min="10" max="5000" value="' + cfg.maxRev + '"><small>Per deck. Most-forgotten cards are shown first when the cap bites.</small></div>'
     + '<div class="set"><label for="setRet"><b>Target retention</b></label><select class="inp" id="setRet">' + [0.8, 0.85, 0.9, 0.93, 0.95].map(v => opt(v, cfg.retention, Math.round(v * 100) + '%')).join('') + '</select><small>How likely you should be to recall a card when it comes due. Higher means shorter intervals and more reviews for each card.</small></div>'
     + '<div class="set"><label for="setType"><b>Type your answer before revealing</b></label><select class="inp" id="setType">' + opt('0', cfg.typeFirst ? 1 : 0, 'Off') + opt('1', cfg.typeFirst ? 1 : 0, 'On') + '</select><small>Slower per card, but producing the answer yourself is the strongest form of practice.</small></div>'
@@ -1503,6 +1581,7 @@ const ACT = {
   'del-deck'(el) { const id = el.dataset.deck; confirmBox('Delete ' + deckName(id) + '?', BUILTIN[id] ? 'You can restore a built-in deck later, but your progress on it is removed.' : 'The deck and your progress on it are removed from every device. Export it first if you want a copy.', 'Delete', () => { deleteDeck(id); KV.del('m:' + id); toast('Deck deleted'); render(); }); },
   restore(el) { restoreDeck(el.dataset.deck); render(); },
   hold(el) { const d = el.dataset.deck, h = !held(d); setHold(d, h); toast(h ? 'New cards off for ' + deckName(d) + '. Its reviews continue.' : 'New cards on for ' + deckName(d)); render(); },
+  'split-even'() { deckList().forEach(d => { if (+(meta().decks[d.id] || {}).share > 0) setShare(d.id, 0); }); toast('New cards are split evenly'); render(); },
   'hold-all'(el) { const h = el.dataset.hold === '1'; let n = 0; deckList().forEach(d => { if (held(d.id) !== h) { setHold(d.id, h); n++; } }); toast(n ? 'New cards ' + (h ? 'off' : 'on') + ' for every deck' : 'Already ' + (h ? 'off' : 'on') + ' for every deck'); render(); }
 };
 document.addEventListener('click', e => {
@@ -1517,15 +1596,17 @@ document.addEventListener('submit', e => {
   else if (f.id === 'importForm') finishImport($('#impName').value.trim(), $('#impInto').value);
   else if (f.id === 'pasteForm') { try { const r = parseDelimited($('#pText').value, $('#pName').value.trim() || 'Pasted deck'); if (!r.cards.length) return toast('No cards found'); previewImport(r, () => {}); } catch (err) { toast(err.message); } }
   else if (f.id === 'newDeckForm') { const id = createDeck($('#ndName').value.trim() || 'New deck', [], ''); closeModal(); BROWSE.deck = id; go('browse'); toast('Deck created. Add your first card.'); }
+  else if (f.id === 'splitForm') saveSplit();
   else if (f.id === 'renameForm') { const id = f.dataset.deck, m = meta().decks; m[id] = Object.assign({}, m[id], { name: $('#rnName').value.trim() || deckName(id), mod: tnow() }); touch('meta'); closeModal(); render(); }
 });
 let searchTimer = 0;
-document.addEventListener('input', e => { if (e.target.id === 'bSearch') { BROWSE.q = e.target.value; clearTimeout(searchTimer); searchTimer = setTimeout(() => { render(); const s = $('#bSearch'); if (s) { s.focus(); s.setSelectionRange(s.value.length, s.value.length); } }, 220); } });
+document.addEventListener('input', e => { if (e.target.dataset && e.target.dataset.share) { splitLive(e.target); return; } if (e.target.id === 'bSearch') { BROWSE.q = e.target.value; clearTimeout(searchTimer); searchTimer = setTimeout(() => { render(); const s = $('#bSearch'); if (s) { s.focus(); s.setSelectionRange(s.value.length, s.value.length); } }, 220); } });
 document.addEventListener('change', e => {
   const t = e.target, v = t.value;
   if (t.id === 'bDeck') { BROWSE.deck = v; BROWSE.open = null; render(); }
   else if (t.id === 'sDeck') { STATS_DECK = v; render(); }
-  else if (t.id === 'setNew') saveSettings({ newPerDay: Math.max(0, Math.min(500, Math.round(+v) || 0)) });
+  else if (t.id === 'setNew') { saveSettings({ newPerDay: Math.max(0, Math.min(500, Math.round(+v) || 0)) }); const b = $('#splitBox'); if (b) b.innerHTML = splitHtml(); }
+  else if (t.dataset && t.dataset.share) { t.value = Math.max(0, Math.min(100, Math.round(+v) || 0)); splitLive(t); }
   else if (t.id === 'setRev') saveSettings({ maxRev: Math.max(10, Math.min(5000, Math.round(+v) || 200)) });
   else if (t.id === 'setRet') saveSettings({ retention: +v });
   else if (t.id === 'setType') saveSettings({ typeFirst: v === '1' });
